@@ -1,0 +1,101 @@
+name: End-to-end test
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mongo:
+        image: mongo:7
+        ports:
+          - 27017:27017
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+
+      - name: Build all four services
+        run: |
+          for d in eureka-server customer_service order_service api-gateway-service; do
+            mvn -B -q -f $d/pom.xml package -DskipTests
+          done
+          ls -1 */target/*-SNAPSHOT.jar
+
+      - name: Start services in order
+        run: |
+          start() {
+            nohup java -jar "$1/target/$1-0.0.1-SNAPSHOT.jar" > "$1.log" 2>&1 &
+          }
+          start eureka-server
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:8761/ > /dev/null && echo "Eureka up after ~$((i*3))s" && break
+            sleep 3
+          done
+          start customer_service
+          start order_service
+          start api-gateway-service
+
+      - name: Wait for registration in Eureka
+        run: |
+          for i in $(seq 1 60); do
+            APPS=$(curl -s -H 'Accept: application/json' http://localhost:8761/eureka/apps | jq -r '.applications.application[]?.name' | sort | tr '\n' ' ')
+            echo "[$i] registered: $APPS"
+            echo "$APPS" | grep -q "API-GATEWAY-SERVICE" && echo "$APPS" | grep -q "CUSTOMER-SERVICE" && echo "$APPS" | grep -q "ORDER-SERVICE" && exit 0
+            sleep 5
+          done
+          echo "Not all services registered"; exit 1
+
+      - name: Functional tests through the gateway (port 9090)
+        run: |
+          GW=http://localhost:9090
+          # wait until the gateway can actually route to each service (it refreshes its registry periodically)
+          for path in customer-service/api/customers order-service/api/orders; do
+            ok=0
+            for i in $(seq 1 40); do
+              code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' $GW/$path)
+              echo "probe $path -> $code"
+              [ "$code" = "200" ] && ok=1 && break
+              sleep 5
+            done
+            [ $ok = 1 ] || { echo "FAIL: gateway cannot route to $path"; exit 1; }
+          done
+
+          echo "=== 1. Create customer"
+          R=$(curl -s -m 15 -w '\nHTTP %{http_code}' -X POST $GW/customer-service/api/customers -H 'Content-Type: application/json' -d '{"name":"Abel","email":"abel@example.com"}')
+          echo "$R"
+          ID=$(echo "$R" | head -n1 | jq -r '.id')
+          [ "$ID" != "null" ] && [ -n "$ID" ] || { echo "FAIL: no customer id"; exit 1; }
+
+          echo "=== 2. Create order for customer $ID"
+          R=$(curl -s -m 15 -w '\nHTTP %{http_code}' -X POST $GW/order-service/api/orders -H 'Content-Type: application/json' -d "{\"customerId\":\"$ID\",\"product\":\"Laptop\",\"quantity\":1,\"price\":999.99}")
+          echo "$R"
+          echo "$R" | head -n1 | jq -e '.id and .product=="Laptop"' > /dev/null || { echo "FAIL: order not created"; exit 1; }
+
+          echo "=== 3. Get customer $ID orders via customer service (customer -> gateway -> order)"
+          R=$(curl -s -m 15 -w '\nHTTP %{http_code}' $GW/customer-service/api/customers/$ID/orders)
+          echo "$R"
+          echo "$R" | head -n1 | jq -e 'length==1 and .[0].product=="Laptop" and .[0].customerId=="'"$ID"'"' > /dev/null || { echo "FAIL: orders not returned correctly"; exit 1; }
+
+          echo "=== 4. Get customer by id and list orders directly on order service"
+          curl -s -m 15 -w '\nHTTP %{http_code}\n' $GW/customer-service/api/customers/$ID
+          curl -s -m 15 -w '\nHTTP %{http_code}\n' $GW/order-service/api/orders/customer/$ID
+          echo "ALL TESTS PASSED"
+
+      - name: Service logs (errors and tails)
+        if: always()
+        run: |
+          for f in eureka-server customer_service order_service api-gateway-service; do
+            echo "################ $f.log: ERROR/Exception lines"
+            grep -E "ERROR|Exception|APPLICATION FAILED" $f.log | head -15 || true
+            echo "################ $f.log: tail"
+            tail -5 $f.log || true
+          done
