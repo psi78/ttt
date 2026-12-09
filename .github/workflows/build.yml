@@ -1,0 +1,25 @@
+name: Build all services
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [eureka-server, customer_service, order_service, api-gateway-service]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+
+      - name: Compile and package (${{ matrix.service }})
+        run: mvn -B -f ${{ matrix.service }}/pom.xml package -DskipTests
